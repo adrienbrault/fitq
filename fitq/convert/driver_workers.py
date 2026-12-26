@@ -57,7 +57,12 @@ from fitq.convert.layer import (
     round_experts,
     shared_down_hout_from_dense,
 )
-from fitq.convert.runner import available_host_ram_bytes, free_cuda_mem, release_pinned_host_cache
+from fitq.convert.runner import (
+    available_host_ram_bytes,
+    free_cuda_mem,
+    release_pinned_host_cache,
+    wide_fp64_gpu_req_bytes,
+)
 from fitq.convert.runtime import capshard, prof
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
@@ -386,7 +391,7 @@ def _copy_task_meta(t: dict, *, hout_file: str | None) -> dict:
         "tag": t["tag"], "names": list(t["names"]), "leaders": list(t["leaders"]),
         "numel": int(t["numel"]), "two": bool(t["two"]), "hout_file": hout_file,
     }
-    for k in ("row_range", "full_rows", "slice_idx", "num_slices", "hout_blk"):
+    for k in ("row_range", "full_rows", "slice_idx", "num_slices", "hout_blk", "hout_width"):
         if k in t:
             out[k] = t[k]
     return out
@@ -464,6 +469,14 @@ def post_dense_shards(
         man["blob_dir"] = str(blob_dir)
     if need_direct_hout and any(t["two"] for t in tasks):
         man["hout_source"] = {"layer": int(l), "file": f"layer{l:03d}.pt"}
+    try:
+        lead_dev = torch.device(getattr(c, "device", "cpu"))
+        if lead_dev.type == "cuda" and torch.cuda.is_available():
+            _, lead_total_b = _cap_mem_get_info(lead_dev)
+            if int(lead_total_b) > 0:
+                man["lead_vram_total_bytes"] = int(lead_total_b)
+    except Exception:
+        pass
     mp = dcap / f"manifest_{stage:02d}.json"
     if todo_tasks or not mp.exists():
         atomic_write_json(mp, man)
@@ -1418,14 +1431,74 @@ class WorkerCoordinator:
         if est_exp <= 0:
             return False
         # Match runner.wide_fp64_to_host(dev, max_w, fp64_matrices=3) + Hoq already allocated on GPU (w*w*8)
-        need_with_hoq = 4 * max_w * max_w * 8 + max_w * max_w * 4
-        headroom_b = min(4 << 30, max(2 << 30, int(int(total_b) * 0.15)))
-        req_b = need_with_hoq + headroom_b
+        req_b = wide_fp64_gpu_req_bytes(max_w, int(total_b), fp64_matrices=4)
         # Reserve ~4 GiB for dense weights + CUDA context; skip experts ONLY when skipping flips CPU -> GPU.
         dense_overhead = 4 << 30
         fits_without_experts = (int(total_b) - dense_overhead) >= req_b
         fits_with_experts = (int(total_b) - dense_overhead - est_exp) >= req_b
         return bool(fits_without_experts and not fits_with_experts)
+
+    def _should_defer_wide_dense_task(self, layer_idx: int, mt: dict, man: dict, *, who: str) -> bool:
+        """Defer an atomic wide 2D H_out task only when it would spill to host RAM here AND a strictly larger live rank fits it on GPU.
+
+        Homogeneous rigs (all GPUs equal VRAM) never defer because no peer exceeds ``my_total + 1 GiB``.
+        Lead never defers, guaranteeing forward progress even if all larger workers exit.
+        """
+        if who != "worker" or not mt.get("two") or mt.get("hout_blk") is not None:
+            return False
+        w = int(mt.get("hout_width") or 0)
+        if w < 8192:
+            return False
+        dev_t = torch.device(self.dev)
+        if dev_t.type != "cuda" or not torch.cuda.is_available():
+            return False
+        try:
+            free_b, total_b = _cap_mem_get_info(dev_t)
+            cached_free = max(0, int(torch.cuda.memory_reserved(dev_t)) - int(torch.cuda.memory_allocated(dev_t)))
+        except Exception:
+            return False
+        my_total = int(total_b)
+        if my_total <= 0:
+            return False
+        dense_overhead = 4 << 30
+        est_layer = int(self._est_layer_bytes(layer_idx))
+        if my_total <= (20 << 30):
+            my_fits_gpu = False
+        else:
+            my_req = wide_fp64_gpu_req_bytes(w, my_total, fp64_matrices=4)
+            my_avail = int(free_b) + cached_free
+            my_cap = max(0, my_total - dense_overhead - est_layer)
+            if int(layer_idx) in self._cache_lru:
+                post_load_free = my_avail
+            elif len(self._cache_lru) >= self._max_cache_slots(layer_idx):
+                post_load_free = min(my_avail, my_cap)
+            else:
+                post_load_free = min(max(0, my_avail - est_layer), my_cap)
+            my_fits_gpu = post_load_free >= my_req
+        if my_fits_gpu:
+            return False
+        peer_totals: list[int] = []
+        lead_total = int(man.get("lead_vram_total_bytes") or 0)
+        if lead_total > 0:
+            peer_totals.append(lead_total)
+        idle_min = max(1.0, float(getattr(self.a, "lead_claim_idle_min", 5.0) or 5.0))
+        my_pid = os.getpid()
+        for ew in live_workers(self.work, idle_min):
+            try:
+                if int(ew.get("pid", -1)) == my_pid:
+                    continue
+                wt = int(ew.get("vram_total_bytes") or 0)
+            except (TypeError, ValueError):
+                continue
+            if wt > 0:
+                peer_totals.append(wt)
+        for pt in peer_totals:
+            if pt <= my_total + (1 << 30) or pt <= (20 << 30):
+                continue
+            peer_req = wide_fp64_gpu_req_bytes(w, pt, fp64_matrices=4)
+            if (pt - dense_overhead - est_layer) >= peer_req:
+                return True
+        return False
 
     def _est_layer_bytes(self, layer_idx: int) -> int:
         est = self._layer_est_cache.get(layer_idx)
@@ -1774,6 +1847,7 @@ class WorkerCoordinator:
                 mt for mt in man.get("tasks", [])
                 if not _part_saver_is_inflight(self._part_saver, store.dir, mt["tag"])
                 and is_claimable(store.dir / f"{mt['tag']}.claim", store.dir / f"{mt['tag']}.pt")
+                and not self._should_defer_wide_dense_task(l, mt, man, who=who)
             ]
             if not open_tasks:
                 continue

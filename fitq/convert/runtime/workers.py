@@ -327,8 +327,22 @@ def gpu_pcie_root_group(dev: int = 0) -> str:
     return root
 
 
+def gpu_vram_total_bytes(dev: int = 0) -> int:
+    """Return this process's CUDA GPU total VRAM in bytes (honoring memory-fraction caps), or ``0``."""
+    try:
+        import torch
+        from fitq.convert.runtime.compat import mem_get_info
+
+        if torch.cuda.is_available():
+            _, total_b = mem_get_info(int(dev))
+            return max(0, int(total_b))
+    except Exception:
+        pass
+    return 0
+
+
 def worker_beat(work: Path, t_start: float) -> None:
-    """A --worker's registry entry {host, pid, start, t_start, t_active, pcie_root}: written atomically."""
+    """A --worker's registry entry {host, pid, start, t_start, t_active, pcie_root, vram_total_bytes}: atomic."""
     d = Path(work) / WORKERS_DIR
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{platform.node()}.{os.getpid()}.json"
@@ -343,6 +357,9 @@ def worker_beat(work: Path, t_start: float) -> None:
     pcie_root = gpu_pcie_root_group()
     if pcie_root:
         rec["pcie_root"] = pcie_root
+    vram_b = gpu_vram_total_bytes()
+    if vram_b > 0:
+        rec["vram_total_bytes"] = vram_b
     tmp.write_text(json.dumps(rec))
     os.replace(tmp, p)
 

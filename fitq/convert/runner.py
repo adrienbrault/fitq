@@ -385,6 +385,19 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     return max(0, avail - int(eff_reserve * (1 << 30)))
 
 
+def wide_fp64_gpu_req_bytes(
+    width: int,
+    total_vram_bytes: int,
+    *,
+    fp64_matrices: int = 2,
+) -> int:
+    """VRAM bytes (FP64 matrices + FP32 working product + proportional headroom) required to keep wide FP64 ops on GPU."""
+    w = int(width)
+    need_b = int(fp64_matrices) * w * w * 8 + w * w * 4
+    headroom_b = min(4 << 30, max(2 << 30, int(int(total_vram_bytes) * 0.15)))
+    return need_b + headroom_b
+
+
 def wide_fp64_to_host(
     dev: torch.device | str | None,
     width: int,
@@ -394,8 +407,9 @@ def wide_fp64_to_host(
 ) -> bool:
     """Return True when wide (>= ``min_width``) FP64 buffers should live in host RAM instead of CUDA VRAM.
 
-    Triggers on tight GPUs (<= 20 GiB total VRAM) or whenever free+cached VRAM cannot hold the requested
-    FP64 matrices plus one FP32 working product and proportional headroom.
+    Triggers on tight GPUs (<= 20 GiB total VRAM) or whenever free+cached VRAM (after reclaiming
+    unreachable Python refs and cached CUDA blocks) cannot hold the requested FP64 matrices plus
+    one FP32 working product and proportional headroom.
     """
     if dev is None or int(width) < int(min_width):
         return False
@@ -411,10 +425,18 @@ def wide_fp64_to_host(
         return False
     if int(total_b) <= (20 << 30):
         return True
-    w = int(width)
-    need_b = int(fp64_matrices) * w * w * 8 + w * w * 4
-    headroom_b = min(4 << 30, max(2 << 30, int(total_b * 0.15)))
-    return (int(free_b) + cached_free) < (need_b + headroom_b)
+    req_b = wide_fp64_gpu_req_bytes(width, total_b, fp64_matrices=fp64_matrices)
+    if (int(free_b) + cached_free) >= req_b:
+        return False
+    # Reclaim unreachable Python refs and cached CUDA blocks before punting multi-GiB FP64 to host RAM.
+    gc.collect()
+    try:
+        torch.cuda.empty_cache()
+        free_b, total_b = _cap_mem_get_info(dev_obj)
+        cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    except Exception:
+        pass
+    return (int(free_b) + cached_free) < req_b
 
 
 def same_device(a: torch.device, b: torch.device) -> bool:

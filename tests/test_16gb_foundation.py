@@ -249,10 +249,40 @@ def test_wide_fp64_to_host_policy(monkeypatch):
     assert runner.wide_fp64_to_host(dev, 17408, fp64_matrices=2) is True
 
     # 64 GiB GPU: ample free stays on GPU; tight free with 4 FP64 matrices (upstream_metric) offloads
+    # (independent of host RAM so low-RAM CI runners never force GPU OOM on fp64_matrices=4)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (40 * GIB, 64 * GIB))
     assert runner.wide_fp64_to_host(dev, 17408, fp64_matrices=4) is False
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 64 * GIB))
     assert runner.wide_fp64_to_host(dev, 17408, fp64_matrices=4) is True
+
+    # 80 GiB GPU with 32K width: gc.collect() + empty_cache() keeps FP64 on GPU if reclamation recovers enough VRAM
+    reclaim_calls = {"gc": 0, "empty": 0}
+    orig_gc_collect = runner.gc.collect
+
+    def _fake_gc():
+        reclaim_calls["gc"] += 1
+        return 0
+
+    def _fake_empty_cache():
+        reclaim_calls["empty"] += 1
+
+    monkeypatch.setattr(runner.gc, "collect", _fake_gc)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _fake_empty_cache)
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda _d=None: ((44 * GIB, 80 * GIB) if reclaim_calls["empty"] > 0 else (20 * GIB, 80 * GIB)),
+    )
+    assert runner.wide_fp64_to_host(dev, 32768, fp64_matrices=3) is False
+    assert reclaim_calls["gc"] == 1 and reclaim_calls["empty"] == 1
+
+    # Planted-fault control: if VRAM stays insufficient after gc + empty_cache, still offloads to host
+    reclaim_calls["gc"] = 0
+    reclaim_calls["empty"] = 0
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (20 * GIB, 80 * GIB))
+    assert runner.wide_fp64_to_host(dev, 32768, fp64_matrices=3) is True
+    assert reclaim_calls["gc"] == 1 and reclaim_calls["empty"] == 1
+    monkeypatch.setattr(runner.gc, "collect", orig_gc_collect)
 
 
 def test_upstream_tap_host_offload_bit_exact(monkeypatch):

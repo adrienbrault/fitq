@@ -856,3 +856,100 @@ def test_row_slice_crash_resume_and_planted_corrupt_missing_red(tmp_path: Path, 
             + [(next(r for r in all_parts[i]["records"] if isinstance(r, PackedTensor)),
                 all_parts[i]["stats"][gate_unit], None) for i in gate_idx[1:]],
         )
+
+
+def test_generic_vram_aware_wide_dense_deferral(tmp_path: Path, monkeypatch):
+    """Generic shape/VRAM dense deferral routes wide 2D H_out tasks off smaller GPUs ONLY when a strictly
+    larger live rank fits them on GPU, without hurting homogeneous rigs or small same-named linears."""
+    import types
+    from fitq.convert import driver_workers as dw
+    from fitq.convert.dense_row_shard import plan_row_sharded_dense_tasks
+    from fitq.convert.runtime import workers as rt_workers
+
+    GIB = 1 << 30
+
+    # 1) plan_row_sharded_dense_tasks records hout_width iff atomic 2D two-sided (hout_blk is None)
+    entries = [
+        {"name": "attn.wq_b", "leader": "attn.wq_b", "key": "k0", "batch_key": "b0",
+         "two": True, "m": 32768, "n": 1536, "numel": 32768 * 1536, "cost": 100, "first_idx": 0, "hout_blk": None},
+        {"name": "attn.indexer.wq_b", "leader": "attn.indexer.wq_b", "key": "k1", "batch_key": "b1",
+         "two": True, "m": 4096, "n": 1536, "numel": 4096 * 1536, "cost": 50, "first_idx": 1, "hout_blk": None},
+        {"name": "mlp.gate_proj", "leader": "mlp.gate_proj", "key": "k2", "batch_key": "b2",
+         "two": True, "m": 16384, "n": 4096, "numel": 16384 * 4096, "cost": 80, "first_idx": 2, "hout_blk": 128},
+        {"name": "attn.wo_a", "leader": "attn.wo_a", "key": "k3", "batch_key": "b3",
+         "two": False, "m": 8192, "n": 4096, "numel": 8192 * 4096, "cost": 40, "first_idx": 3, "hout_blk": None},
+    ]
+    tasks = plan_row_sharded_dense_tasks(entries, stage=0, n_gpus=4)
+    by_first_name = {t["names"][0]: t for t in tasks}
+    assert by_first_name["attn.wq_b"]["hout_width"] == 32768
+    assert by_first_name["attn.indexer.wq_b"]["hout_width"] == 4096
+    assert "hout_width" not in by_first_name["mlp.gate_proj"]
+    assert "hout_width" not in by_first_name["attn.wo_a"]
+    copied = dw._copy_task_meta(by_first_name["attn.wq_b"], hout_file=None)
+    assert copied["hout_width"] == 32768
+
+    # 2) worker_beat records vram_total_bytes when CUDA is available
+    monkeypatch.setattr(rt_workers, "gpu_pcie_root_group", lambda dev=0: "")
+    monkeypatch.setattr(rt_workers, "gpu_vram_total_bytes", lambda dev=0: 80 * GIB)
+    rt_workers.worker_beat(tmp_path, time.time())
+    wfiles = list((tmp_path / rt_workers.WORKERS_DIR).glob("*.json"))
+    assert len(wfiles) == 1
+    assert json.loads(wfiles[0].read_text())["vram_total_bytes"] == 80 * GIB
+
+    # 3) _should_defer_wide_dense_task matrix across heterogeneous & homogeneous rigs
+    coord = object.__new__(dw.WorkerCoordinator)
+    coord.dev = "cuda:0"
+    coord.work = tmp_path
+    coord.a = types.SimpleNamespace(lead_claim_idle_min=5.0)
+    coord._cache_lru = {}
+    coord._est_layer_bytes = lambda _l: 22 * GIB
+    coord._max_cache_slots = lambda _l: 1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 0)
+
+    mt_wide_32k = {"tag": "d00_0000", "names": ["attn.wq_b"], "two": True, "hout_width": 32768}
+    mt_small_4k = {"tag": "d00_0001", "names": ["attn.indexer.wq_b"], "two": True, "hout_width": 4096}
+    mt_med_8k = {"tag": "d00_0002", "names": ["attn.proj_8k"], "two": True, "hout_width": 8192}
+
+    # 3a) Heterogeneous 80 GiB lead + 64 GiB worker:
+    #     - 32K task (needs 40 GiB; 64-4-22=38 < 40, 80-4-22=54 >= 40) -> 64 GiB worker defers
+    #     - 4K indexer.wq_b (< 8192) -> NEVER deferred
+    #     - 8K task (needs 6.25 GiB; fits easily on 64 GiB) -> NEVER deferred
+    #     - Lead NEVER defers even on 64 GiB
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d=None: (56 * GIB, 64 * GIB))
+    monkeypatch.setattr(dw, "live_workers", lambda _w, _m: [])
+    man_80_lead = {"lead_vram_total_bytes": 80 * GIB}
+    assert coord._should_defer_wide_dense_task(0, mt_wide_32k, man_80_lead, who="worker") is True
+    assert coord._should_defer_wide_dense_task(0, mt_small_4k, man_80_lead, who="worker") is False
+    assert coord._should_defer_wide_dense_task(0, mt_med_8k, man_80_lead, who="worker") is False
+    assert coord._should_defer_wide_dense_task(0, mt_wide_32k, man_80_lead, who="lead") is False
+
+    # 3b) Same heterogeneous rig on an 80 GiB worker: fits on GPU -> NEVER defers
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d=None: (72 * GIB, 80 * GIB))
+    assert coord._should_defer_wide_dense_task(0, mt_wide_32k, man_80_lead, who="worker") is False
+
+    # 3c) Homogeneous < 70 GiB rigs (4x64, 4x48, 8x24): NO peer is strictly larger -> NEVER defers
+    for homog_gib in (64, 48, 32, 24):
+        monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d=None, g=homog_gib: ((g - 4) * GIB, g * GIB))
+        monkeypatch.setattr(
+            dw, "live_workers",
+            lambda _w, _m, g=homog_gib: [{"pid": os.getpid() + 1, "vram_total_bytes": g * GIB}],
+        )
+        man_homog = {"lead_vram_total_bytes": homog_gib * GIB}
+        assert coord._should_defer_wide_dense_task(0, mt_wide_32k, man_homog, who="worker") is False
+
+    # 3d) Heterogeneous 32 GiB + 24 GiB where NEITHER GPU fits 32K (needs 40 GiB) -> NEVER defers
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d=None: (20 * GIB, 24 * GIB))
+    monkeypatch.setattr(dw, "live_workers", lambda _w, _m: [{"pid": os.getpid() + 1, "vram_total_bytes": 32 * GIB}])
+    assert coord._should_defer_wide_dense_task(0, mt_wide_32k, {"lead_vram_total_bytes": 32 * GIB}, who="worker") is False
+
+    # 3e) Heterogeneous 64 GiB lead + live 80 GiB sibling worker -> 64 GiB worker defers;
+    #     when the 80 GiB sibling exits (disappears from live_workers), 64 GiB worker stops deferring!
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d=None: (56 * GIB, 64 * GIB))
+    man_64_lead = {"lead_vram_total_bytes": 64 * GIB}
+    monkeypatch.setattr(dw, "live_workers", lambda _w, _m: [{"pid": os.getpid() + 99, "vram_total_bytes": 80 * GIB}])
+    assert coord._should_defer_wide_dense_task(0, mt_wide_32k, man_64_lead, who="worker") is True
+    monkeypatch.setattr(dw, "live_workers", lambda _w, _m: [])
+    assert coord._should_defer_wide_dense_task(0, mt_wide_32k, man_64_lead, who="worker") is False

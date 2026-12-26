@@ -274,6 +274,7 @@ def plan_row_sharded_dense_tasks(
                 "slice_idx": 0,
                 "two": True,
                 "hout_blk": hout_blk,
+                "hout_width": int(e["m"]) if hout_blk is None else None,
             })
         else:
             gkey = (e["key"], e["batch_key"])
@@ -322,6 +323,8 @@ def plan_row_sharded_dense_tasks(
             t["num_slices"] = int(g["num_slices"])
         if g.get("hout_blk") is not None:
             t["hout_blk"] = int(g["hout_blk"])
+        if g.get("hout_width") is not None:
+            t["hout_width"] = int(g["hout_width"])
         tasks.append(t)
     return tasks
 
